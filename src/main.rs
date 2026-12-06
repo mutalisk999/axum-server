@@ -72,8 +72,35 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Wait for Ctrl-C or (on Unix) SIGTERM, then stop background tasks. SIGTERM is
+/// what `docker stop` / systemd / Kubernetes send, so handling it is required
+/// for graceful shutdown in containers.
 async fn shutdown_signal(tasks: thread_task::TaskManager) {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
     tracing::info!("Shutdown signal received");
     tasks.stop_all().await;
     tracing::info!("Shutdown complete");

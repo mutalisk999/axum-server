@@ -6,6 +6,12 @@ use axum::http::HeaderMap;
 use crate::app::SharedState;
 use crate::errors::AppError;
 
+/// Cap on distinct in-memory rate-limit buckets, matching the Python
+/// `_MEMORY_STORE_MAX_KEYS`. Prevents unbounded memory growth while Redis is
+/// unavailable (every distinct `rate_limit:{func}:{ip}` would otherwise become
+/// a permanent entry — an attacker-leverageable DoS during a Redis outage).
+const MEMORY_STORE_MAX_KEYS: usize = 10_000;
+
 /// Best-effort client IP used as the rate-limit bucket key. With 0 trusted
 /// hops only the transport peer is trusted (X-Forwarded-For is forgeable);
 /// with N hops the real client is the Nth entry from the right of XFF.
@@ -18,8 +24,6 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trusted_proxy_ho
                 .filter(|s| !s.is_empty())
                 .collect();
             if !parts.is_empty() {
-                // len - hops, clamped to 0 (saturating_sub mirrors the Python
-                // `if idx < 0: idx = 0`).
                 let idx = parts.len().saturating_sub(trusted_proxy_hops);
                 return parts[idx].to_string();
             }
@@ -64,7 +68,10 @@ pub async fn rate_limit(
     // In-memory sliding window.
     let now = Instant::now();
     let window = window_seconds as f64;
-    let mut store = state.rate_store.lock().unwrap();
+    // Recover from a poisoned mutex instead of panicking: a handler could have
+    // panicked while holding the lock, but the stored timestamps are still
+    // valid, so the limiter should keep working.
+    let mut store = state.rate_store.lock().unwrap_or_else(|e| e.into_inner());
     let bucket = store.entry(key).or_default();
     bucket.retain(|t| now.duration_since(*t).as_secs_f64() < window);
     if bucket.len() >= max_requests {
@@ -74,6 +81,16 @@ pub async fn rate_limit(
         ));
     }
     bucket.push(now);
+
+    // Periodically purge expired timestamps and drop emptied buckets so the
+    // store cannot grow without bound (ported from the Python sweep).
+    if store.len() > MEMORY_STORE_MAX_KEYS {
+        store.retain(|_, v| {
+            v.retain(|t| now.duration_since(*t).as_secs_f64() < window);
+            !v.is_empty()
+        });
+    }
+
     Ok(())
 }
 
@@ -93,7 +110,6 @@ mod tests {
 
     #[test]
     fn zero_hops_ignores_xff() {
-        // Direct exposure: XFF is forgeable, so it is ignored; no peer -> unknown.
         assert_eq!(client_ip(&xff(), None, 0), "unknown");
     }
 

@@ -50,7 +50,7 @@ pub async fn create_app_state(config: Config, config_pass: &str) -> anyhow::Resu
         )
     })?;
 
-    if jwt_secret.as_bytes().len() < 32 {
+    if jwt_secret.len() < 32 {
         tracing::warn!(
             "JWT_SECRET is shorter than 32 bytes - HMAC-SHA256 keys should be at least 32 bytes."
         );
@@ -176,6 +176,24 @@ pub fn test_state(jwt_secret: &str) -> SharedState {
         config,
         redis: RedisClient::disabled(),
         db: None,
+        auth,
+        rate_store: Mutex::new(HashMap::new()),
+        #[cfg(feature = "etcd")]
+        etcd: None,
+    })
+}
+
+/// Build an AppState wired to a real MySQL pool (used by DB integration tests).
+/// Redis is disabled and auth is initialized with a known secret.
+#[doc(hidden)]
+pub fn test_state_with_db(jwt_secret: &str, db: MySqlPool) -> SharedState {
+    let config = Config::test_default();
+    let mut auth = AuthHandler::new();
+    auth.initialize(jwt_secret.to_string());
+    Arc::new(AppState {
+        config,
+        redis: RedisClient::disabled(),
+        db: Some(db),
         auth,
         rate_store: Mutex::new(HashMap::new()),
         #[cfg(feature = "etcd")]

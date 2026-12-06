@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use redis::aio::{ConnectionManager, MultiplexedConnection};
 use redis::cluster_async::ClusterConnection;
@@ -18,14 +18,32 @@ end
 return count
 "#;
 
+/// The rate-limit Lua script, compiled once and reused across calls.
+fn limit_script() -> &'static redis::Script {
+    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| redis::Script::new(INCR_EXPIRE_SCRIPT))
+}
+
+/// Sentinel client plus a cached master connection. The master is resolved
+/// through the sentinels only when the cache is empty (first use or after an
+/// error invalidated it), avoiding a sentinel round trip on every operation.
+struct SentinelState {
+    client: SentinelClient,
+    conn: Option<MultiplexedConnection>,
+}
+
 /// Three client topologies, all async and all Clone (cheap handle clones).
+//
+// The variants differ in size (ConnectionManager is the largest), but each is
+// cloned on every op and dispatched on the hot path; boxing the large variant
+// to equalize sizes would add an allocation + indirection per request for no
+// real gain, since there is exactly one long-lived Backend per process.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Backend {
     Standalone(ConnectionManager),
     Cluster(ClusterConnection),
-    // SentinelClient needs &mut to resolve the master, so it is shared behind a
-    // mutex and a fresh master connection is fetched per op (handles failover).
-    Sentinel(Arc<Mutex<SentinelClient>>),
+    Sentinel(Arc<Mutex<SentinelState>>),
 }
 
 /// Async Redis wrapper. Construction never fails hard: a down backend logs and
@@ -38,7 +56,7 @@ pub struct RedisClient {
 }
 
 /// Parse "host:port,host:port" into redis:// URLs, embedding `password` as the
-/// URL auth when provided (used for the sentinel node auth).
+/// URL auth when provided.
 fn parse_nodes(spec: &Option<String>, password: &Option<String>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(s) = spec {
@@ -121,9 +139,13 @@ impl RedisClient {
                     Some(node_info),
                     redis::sentinel::SentinelServerType::Master,
                 )?;
-                // Probe so a fully-down sentinel set degrades at startup.
-                let _ = client.get_async_connection().await?;
-                Ok(Backend::Sentinel(Arc::new(Mutex::new(client))))
+                // Probe + prime the cache so a fully-down sentinel set degrades
+                // at startup.
+                let conn = client.get_async_connection().await?;
+                Ok(Backend::Sentinel(Arc::new(Mutex::new(SentinelState {
+                    client,
+                    conn: Some(conn),
+                }))))
             }
             _ => {
                 let client = redis::Client::open(cfg.redis_url.clone())?;
@@ -145,11 +167,23 @@ impl RedisClient {
         self.backend.is_some()
     }
 
+    /// Fetch a master connection, using the cached one when present.
     async fn sentinel_conn(
-        client: &Arc<Mutex<SentinelClient>>,
+        st: &Arc<Mutex<SentinelState>>,
     ) -> redis::RedisResult<MultiplexedConnection> {
-        let mut g = client.lock().await;
-        g.get_async_connection().await
+        let mut g = st.lock().await;
+        if let Some(c) = &g.conn {
+            return Ok(c.clone());
+        }
+        let c = g.client.get_async_connection().await?;
+        g.conn = Some(c.clone());
+        Ok(c)
+    }
+
+    /// Drop the cached master connection so the next op re-resolves it through
+    /// the sentinels (handles master failover after an error).
+    async fn sentinel_invalidate(st: &Arc<Mutex<SentinelState>>) {
+        st.lock().await.conn = None;
     }
 
     pub async fn get(&self, key: &str) -> Option<String> {
@@ -157,8 +191,14 @@ impl RedisClient {
         let res: redis::RedisResult<Option<String>> = match backend {
             Backend::Standalone(mut c) => redis_get(&mut c, key).await,
             Backend::Cluster(mut c) => redis_get(&mut c, key).await,
-            Backend::Sentinel(client) => match Self::sentinel_conn(&client).await {
-                Ok(mut c) => redis_get(&mut c, key).await,
+            Backend::Sentinel(st) => match Self::sentinel_conn(&st).await {
+                Ok(mut c) => {
+                    let r = redis_get(&mut c, key).await;
+                    if r.is_err() {
+                        Self::sentinel_invalidate(&st).await;
+                    }
+                    r
+                }
                 Err(e) => Err(e),
             },
         };
@@ -179,8 +219,14 @@ impl RedisClient {
         let res: redis::RedisResult<()> = match backend {
             Backend::Standalone(mut c) => redis_set(&mut c, key, value, expire).await,
             Backend::Cluster(mut c) => redis_set(&mut c, key, value, expire).await,
-            Backend::Sentinel(client) => match Self::sentinel_conn(&client).await {
-                Ok(mut c) => redis_set(&mut c, key, value, expire).await,
+            Backend::Sentinel(st) => match Self::sentinel_conn(&st).await {
+                Ok(mut c) => {
+                    let r = redis_set(&mut c, key, value, expire).await;
+                    if r.is_err() {
+                        Self::sentinel_invalidate(&st).await;
+                    }
+                    r
+                }
                 Err(e) => Err(e),
             },
         };
@@ -201,8 +247,14 @@ impl RedisClient {
         let res: redis::RedisResult<()> = match backend {
             Backend::Standalone(mut c) => redis_del(&mut c, key).await,
             Backend::Cluster(mut c) => redis_del(&mut c, key).await,
-            Backend::Sentinel(client) => match Self::sentinel_conn(&client).await {
-                Ok(mut c) => redis_del(&mut c, key).await,
+            Backend::Sentinel(st) => match Self::sentinel_conn(&st).await {
+                Ok(mut c) => {
+                    let r = redis_del(&mut c, key).await;
+                    if r.is_err() {
+                        Self::sentinel_invalidate(&st).await;
+                    }
+                    r
+                }
                 Err(e) => Err(e),
             },
         };
@@ -222,17 +274,22 @@ impl RedisClient {
             .backend
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Redis client is not initialized"))?;
-        let script = redis::Script::new(INCR_EXPIRE_SCRIPT);
         let count: i64 = match backend {
             Backend::Standalone(mut c) => {
-                script.key(key).arg(expire_seconds).invoke_async(&mut c).await?
+                limit_script().key(key).arg(expire_seconds).invoke_async(&mut c).await?
             }
             Backend::Cluster(mut c) => {
-                script.key(key).arg(expire_seconds).invoke_async(&mut c).await?
+                limit_script().key(key).arg(expire_seconds).invoke_async(&mut c).await?
             }
-            Backend::Sentinel(client) => {
-                let mut c = Self::sentinel_conn(&client).await?;
-                script.key(key).arg(expire_seconds).invoke_async(&mut c).await?
+            Backend::Sentinel(st) => {
+                let mut c = Self::sentinel_conn(&st).await?;
+                match limit_script().key(key).arg(expire_seconds).invoke_async(&mut c).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        Self::sentinel_invalidate(&st).await;
+                        return Err(e.into());
+                    }
+                }
             }
         };
         Ok(count)

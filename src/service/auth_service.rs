@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::app::SharedState;
 use crate::errors::AppError;
@@ -13,6 +14,14 @@ pub const TOKEN_EXPIRES_IN: i64 = DEFAULT_EXPIRATION_SEC;
 const MOCK_ADMIN_PASSWORD_HASH: &str =
     "$2b$12$5yLWERchOfPdEQrZEiY93.F5NkYqLaVGaOu6D4umiWiBQW9rnx./a";
 
+/// Blacklist key = `token_blacklist:<sha256(token)>`. The raw JWT is never
+/// written into the Redis keyspace, so read access to Redis (or a stray
+/// KEYS/SCAN on a shared instance) cannot harvest live tokens.
+fn blacklist_key(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    format!("token_blacklist:{}", hex::encode(digest))
+}
+
 fn ensure_initialized(state: &SharedState) -> Result<(), AppError> {
     if state.auth.secret.is_none() {
         return Err(AppError::ServiceConfig);
@@ -24,8 +33,7 @@ pub async fn login(state: &SharedState, username: &str, password: &str) -> Resul
     ensure_initialized(state)?;
 
     if !state.config.mock_auth_enabled {
-        // No real user store wired in -> service misconfigured (500), matching
-        // the Python RuntimeError path.
+        // No real user store wired in -> service misconfigured (500).
         return Err(AppError::ServiceConfig);
     }
 
@@ -48,13 +56,20 @@ pub async fn login(state: &SharedState, username: &str, password: &str) -> Resul
     Err(AppError::Unauthorized("Invalid username or password".into()))
 }
 
-/// Decode + blacklist check. Returns the claims, or None if invalid/expired/revoked.
+/// Decode + blacklist check. Returns the claims, or None if invalid/expired/
+/// revoked.
+///
+/// NOTE: the revocation (blacklist) check requires Redis. When Redis is
+/// unavailable the check is skipped and a still-unexpired but revoked token is
+/// accepted until its natural expiry — a deliberate availability-over-strict-
+/// revocation tradeoff inherited from the original scaffold. For a fail-closed
+/// deployment, reject here when `state.redis.available()` is false.
 pub async fn verify_token(state: &SharedState, token: &str) -> Option<Claims> {
     let payload = state.auth.decode_token(token)?;
     if state.redis.available()
         && state
             .redis
-            .get(&format!("token_blacklist:{token}"))
+            .get(&blacklist_key(token))
             .await
             .is_some()
     {
@@ -103,7 +118,7 @@ async fn revoke_token(state: &SharedState, token: &str, exp_seconds: i64) {
     if state.redis.available() {
         state
             .redis
-            .set(&format!("token_blacklist:{token}"), "1", exp_seconds)
+            .set(&blacklist_key(token), "1", exp_seconds)
             .await;
     }
 }

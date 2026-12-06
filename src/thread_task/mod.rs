@@ -21,6 +21,12 @@ pub struct TaskManager {
     root: CancellationToken,
 }
 
+impl Default for TaskManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TaskManager {
     pub fn new() -> Self {
         Self {
