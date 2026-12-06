@@ -1,0 +1,45 @@
+# Full-stack run: MySQL + Redis + the axum app.
+#
+# DATABASE_PASS and JWT_SECRET must be AES-256-GCM encrypted with CONFIG_PASS.
+# Generate them first:  ./scripts/gen-secrets.sh
+# which writes a .env (read by compose for ${...} substitution below).
+services:
+  mysql:
+    image: mysql:8
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: dev_db
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-prootpass"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+
+  app:
+    build: .
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      USE_CONFIG: development
+      CONFIG_PASS: ${CONFIG_PASS:-testpass}
+      DATABASE_USER: root
+      DATABASE_PASS: ${DATABASE_PASS}
+      DATABASE_HOST: mysql
+      DATABASE_PORT: "3306"
+      DATABASE_NAME: dev_db
+      JWT_SECRET: ${JWT_SECRET}
+      REDIS_URL: redis://redis:6379/0
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: "7788"
+    ports:
+      - "7788:7788"

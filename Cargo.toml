@@ -1,0 +1,39 @@
+[package]
+name = "axum-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+jsonwebtoken = "9"
+bcrypt = "0.15"
+aes-gcm = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "cluster-async", "sentinel"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-native-tls", "mysql", "chrono", "migrate"] }
+dotenvy = "0.15"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+rpassword = "7"
+uuid = { version = "1", features = ["v4"], optional = true }
+etcd-client = { version = "0.14", optional = true }
+captcha = { version = "0.0.9", optional = true }
+base64 = { version = "0.22", optional = true }
+
+[features]
+default = []
+etcd = ["dep:etcd-client", "dep:uuid"]
+captcha = ["dep:captcha", "dep:base64"]
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

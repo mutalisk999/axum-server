@@ -1,0 +1,7 @@
+/target
+/logs
+.env
+.env.dev
+.env.testing
+.env.prod
+*.sh
