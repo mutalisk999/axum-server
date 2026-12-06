@@ -22,7 +22,8 @@ JWT 认证 + Redis 令牌黑名单、限流、后台任务、MySQL，以及可�
 - **真实 MySQL 持久化**：用户服务使用参数化 `sqlx` 查询；迁移脚本编译期嵌入，
   启动时自动应用。
 - **后台任务**：`TaskManager` + `CancellationToken`，支持 Ctrl-C / SIGTERM
-  优雅停机（容器发送的是 SIGTERM）。
+  优雅停机（容器发送的是 SIGTERM）。IO 任务（`start`）与 CPU 密集任务
+  （`start_blocking`）入口分离，避免重计算挤占服务请求的异步 worker 线程。
 - **可选组件**：etcd（`--features etcd`）、图形验证码（`--features captcha`）。
 - **统一错误**：`{"detail": "..."}` JSON 响应，与 FastAPI 的 `HTTPException` 一致。
 
@@ -113,6 +114,45 @@ mock 登录（仅 dev/testing）：`admin` / `admin123`。
 
 CI（`.github/workflows/ci.yml`）针对一个 MySQL 服务容器运行 build + test +
 clippy，并注入 `TEST_DATABASE_URL`，使 DB 测试在 CI 中实际执行。
+
+## 后台任务
+
+`TaskManager` 运行具名后台任务，每个任务有自己的 `CancellationToken`（根 token
+的子 token，因此 `stop_all` 能级联取消全部）。有两个入口，选对很重要，因为 tokio
+是协作式调度——任务只在 `.await` 处才让出 worker 线程。
+
+- **`start`** —— 用于 IO 密集 / 异步工作。闭包返回一个 future，跑在异步 worker
+  线程池上（即服务 HTTP 请求的那个池）。凡是会 `.await` 的都用它：定时器、网络、
+  数据库、Redis。
+
+- **`start_blocking`** —— 用于不 `.await` 的 CPU 密集计算。闭包是同步的，跑在
+  tokio 专用的 blocking 线程池上，与异步 worker 物理隔离。若改用 `start` 跑这类
+  活，会在整个计算期间钉住一个 worker 线程，拖垮请求延迟
+  （见 `tests::blocking_task_does_not_stall_io_tasks`）。
+
+```rust
+// IO 密集：异步闭包，跑在 worker 池。
+tm.start("ticker", "Ticker", |token| async move {
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => { /* ... */ }
+        }
+    }
+}).await;
+
+// CPU 密集：同步闭包，跑在 blocking 池。
+tm.start_blocking("cpu", "CPU hog", |token| {
+    while !token.is_cancelled() {
+        do_a_chunk();   // 分块计算，块间检查 token
+    }
+}).await;
+```
+
+**协作式取消。** blocking 任务无法被抢占或强制取消：`CancellationToken` 只能让它
+在下一个检查点退出。因此 `start_blocking` 的闭包必须周期性查 `token.is_cancelled()`
+并尽快返回——否则 `stop` / `stop_all` 会一直阻塞到它自己跑完。用 `start` 启动的 IO
+任务则在 `.await` 点干净取消。
 
 ## 安全说明
 

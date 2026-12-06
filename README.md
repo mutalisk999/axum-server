@@ -26,7 +26,9 @@ English | [简体中文](README_CN.md)
 - **Real MySQL persistence**: the user service runs parameterized `sqlx`
   queries; migrations are embedded and applied at startup.
 - **Background tasks**: `TaskManager` + `CancellationToken`, graceful shutdown
-  on Ctrl-C / SIGTERM (containers send SIGTERM).
+  on Ctrl-C / SIGTERM (containers send SIGTERM). Separate entry points for IO
+  tasks (`start`) and CPU-bound tasks (`start_blocking`) keep heavy computation
+  off the async worker threads that serve requests.
 - **Optional**: etcd (`--features etcd`), image captcha (`--features captcha`).
 - **Errors**: unified `{"detail": "..."}` JSON, matching FastAPI `HTTPException`.
 
@@ -119,6 +121,48 @@ Brings up MySQL + Redis + the app:
 
 CI (`.github/workflows/ci.yml`) runs build + test + clippy against a MySQL
 service container, with `TEST_DATABASE_URL` wired so the DB test runs there.
+
+## Background tasks
+
+`TaskManager` runs named background tasks, each with its own
+`CancellationToken` (a child of a root token, so `stop_all` cancels everything).
+There are two entry points, and picking the right one matters because tokio is
+cooperatively scheduled — a task only yields a worker thread at an `.await`.
+
+- **`start`** — for IO-bound / async work. The closure returns a future and
+  runs on the async worker-thread pool (the same pool that serves HTTP
+  requests). Use it for anything that `.await`s: timers, network, DB, Redis.
+
+- **`start_blocking`** — for CPU-bound work that computes without `.await`-ing.
+  The closure is synchronous and runs on tokio's dedicated blocking thread
+  pool, physically isolated from the async workers. Running such work via
+  `start` instead would pin an async worker for the whole computation and
+  degrade request latency (see `tests::blocking_task_does_not_stall_io_tasks`).
+
+```rust
+// IO-bound: async closure, runs on the worker pool.
+tm.start("ticker", "Ticker", |token| async move {
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => { /* ... */ }
+        }
+    }
+}).await;
+
+// CPU-bound: sync closure, runs on the blocking pool.
+tm.start_blocking("cpu", "CPU hog", |token| {
+    while !token.is_cancelled() {
+        do_a_chunk();   // chunk the work; check the token between chunks
+    }
+}).await;
+```
+
+**Cooperative cancellation.** A blocking task cannot be preempted or
+force-cancelled: `CancellationToken` only lets it exit at the next checkpoint.
+So a `start_blocking` closure must poll `token.is_cancelled()` periodically and
+return promptly — otherwise `stop` / `stop_all` will block until it finishes on
+its own. IO tasks started with `start` cancel cleanly at their `.await` points.
 
 ## Security notes
 
