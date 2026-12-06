@@ -5,6 +5,8 @@ FastAPI scaffold. Layered `controller -> service -> database`, with AES-256-GCM
 encrypted secrets, JWT auth + Redis token blacklist, rate limiting, background
 tasks, MySQL, and optional etcd.
 
+English | [简体中文](README_CN.md)
+
 ## Features
 
 - **Async everywhere**: axum 0.7 handlers, `sqlx` MySQL pool, `redis`
@@ -15,12 +17,16 @@ tasks, MySQL, and optional etcd.
   encrypted hex (key = SHA-256 of `CONFIG_PASS`). Byte-compatible with the
   original Python `AesGcm`.
 - **JWT auth**: HS256, 7-day tokens, Redis-backed blacklist (logout / refresh
-  revoke the old token).
+  revoke the old token). Blacklist keys are `token_blacklist:<sha256(token)>`,
+  so a raw JWT is never written into the Redis keyspace.
 - **Rate limiting**: Redis fixed-window (atomic INCR+EXPIRE Lua), in-memory
-  sliding-window fallback; trusted-proxy-hop aware `X-Forwarded-For` parsing.
+  sliding-window fallback (bounded at 10k buckets); trusted-proxy-hop aware
+  `X-Forwarded-For` parsing.
 - **Redis topologies**: `standalone` | `sentinel` | `cluster`.
+- **Real MySQL persistence**: the user service runs parameterized `sqlx`
+  queries; migrations are embedded and applied at startup.
 - **Background tasks**: `TaskManager` + `CancellationToken`, graceful shutdown
-  on Ctrl-C / SIGTERM.
+  on Ctrl-C / SIGTERM (containers send SIGTERM).
 - **Optional**: etcd (`--features etcd`), image captcha (`--features captcha`).
 - **Errors**: unified `{"detail": "..."}` JSON, matching FastAPI `HTTPException`.
 
@@ -37,7 +43,10 @@ tasks, MySQL, and optional etcd.
       utils/             crypto, jwt, bcrypt, redis, rate_limit, logger, etcd
       thread_task/       async background TaskManager
     migrations/          sqlx migrations (users table)
-    tests/api.rs         HTTP integration tests (infra-free)
+    tests/
+      api.rs             HTTP integration tests (infra-free)
+      user_db.rs         DB integration test (gated on TEST_DATABASE_URL)
+    .github/workflows/   CI: build + test + clippy, with a MySQL service
 
 ## Routes (prefix `/api`)
 
@@ -97,8 +106,30 @@ Brings up MySQL + Redis + the app:
 
     cargo test
 
-15 tests: unit (AES-GCM, email, JWT, rate-limit XFF) + HTTP integration
-(`tests/api.rs`, no DB/Redis needed - uses `app::test_state`).
+- **Unit** (11): AES-GCM round-trip / wrong-password / bad-hex, email
+  validation, JWT sign-verify / tamper / expiry, rate-limit `X-Forwarded-For`
+  trusted-hop parsing.
+- **HTTP integration** (`tests/api.rs`, 4): hello, unauthorized 401, mock-admin
+  login, bad-credentials 401 — all infra-free via `app::test_state`.
+- **DB integration** (`tests/user_db.rs`): full user CRUD round-trip. Skipped
+  unless `TEST_DATABASE_URL` is set, so the default run stays infra-free:
+
+      TEST_DATABASE_URL=mysql://root:rootpass@127.0.0.1:3306/test_db \
+        cargo test --test user_db
+
+CI (`.github/workflows/ci.yml`) runs build + test + clippy against a MySQL
+service container, with `TEST_DATABASE_URL` wired so the DB test runs there.
+
+## Security notes
+
+- The token revocation (blacklist) check requires Redis. When Redis is
+  unavailable the check is skipped and a still-unexpired but revoked token is
+  accepted until natural expiry — a deliberate availability-over-strict-
+  revocation tradeoff. For a fail-closed deployment, reject in
+  `auth_service::verify_token` when `state.redis.available()` is false.
+- Secrets are encrypted at rest (AES-256-GCM) and never logged or returned.
+- All SQL is parameterized (`.bind(...)`); the only `format!` into a query is a
+  compile-time constant column list, never user input.
 
 ## Optional features
 
