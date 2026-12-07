@@ -99,8 +99,16 @@ impl TaskManager {
     }
 
     pub async fn stop(&self, id: &str) -> bool {
-        let mut map = self.inner.lock().await;
-        if let Some(entry) = map.remove(id) {
+        // Remove under the lock, then release it before awaiting the handle.
+        // Holding the lock across `.await` would block every concurrent
+        // start/stop until the task reaches its next cancellation checkpoint —
+        // which, for a `start_blocking` task, can be a long compute chunk.
+        // `stop_all` already does this; keep the two symmetric.
+        let entry = {
+            let mut map = self.inner.lock().await;
+            map.remove(id)
+        };
+        if let Some(entry) = entry {
             tracing::info!("Stopping task: {} (ID: {id})", entry.name);
             entry.token.cancel();
             let _ = entry.handle.await;
